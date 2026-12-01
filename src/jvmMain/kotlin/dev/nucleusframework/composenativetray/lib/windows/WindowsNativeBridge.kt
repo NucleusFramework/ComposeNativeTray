@@ -56,6 +56,12 @@ internal object WindowsNativeBridge {
 
     @JvmStatic external fun nativeLoopTray(blocking: Int): Int
 
+    @JvmStatic external fun nativeGetCurrentThreadId(): Int
+
+    @JvmStatic external fun nativeWakeThread(threadId: Int)
+
+    @JvmStatic external fun nativeWaitTray(timeoutMillis: Int): Int
+
     @JvmStatic external fun nativeUpdateTray(handle: Long)
 
     @JvmStatic external fun nativeExitTray()

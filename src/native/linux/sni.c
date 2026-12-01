@@ -15,6 +15,10 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <sys/eventfd.h>
 
 #include <time.h>
 #include <systemd/sd-bus.h>
@@ -154,8 +158,8 @@ struct sni_tray {
     sd_bus_slot *sni_prop_slot;
     sd_bus_slot *menu_prop_slot;
     char        *bus_name;     /* org.kde.StatusNotifierItem-{PID}-1 */
-    int          running;
-    int          quit_pipe[2]; /* write to [1] to wake the event loop */
+    atomic_int   running;
+    int          wake_fd;      /* updates and shutdown wake the event loop */
 
     /* Serializes every sd_bus_* access and the tray state it reads/writes.
      * sd-bus objects are NOT thread-safe: the event loop thread (sd_bus_process)
@@ -225,6 +229,12 @@ static int64_t now_ms(void) {
 
 static inline void bus_lock(sni_tray *tray)   { pthread_mutex_lock(&tray->bus_lock); }
 static inline void bus_unlock(sni_tray *tray) { pthread_mutex_unlock(&tray->bus_lock); }
+
+static void wake_loop(sni_tray *tray) {
+    uint64_t value = 1;
+    while (write(tray->wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+    /* EAGAIN means a wakeup is already pending. */
+}
 
 /* Enqueue a user callback to be fired by the event loop after bus_lock is
  * released. Called only from D-Bus handlers, i.e. with bus_lock already held
@@ -404,11 +414,13 @@ static const char *no_menu_path(desktop_env de) {
 static void emit_new_icon(sni_tray *tray) {
     if (!tray->bus) return;
     sd_bus_emit_signal(tray->bus, SNI_PATH, SNI_IFACE, "NewIcon", "");
+    wake_loop(tray);
 }
 
 static void emit_new_title(sni_tray *tray) {
     if (!tray->bus) return;
     sd_bus_emit_signal(tray->bus, SNI_PATH, SNI_IFACE, "NewTitle", "");
+    wake_loop(tray);
 }
 
 static void emit_layout_updated(sni_tray *tray) {
@@ -422,11 +434,13 @@ static void emit_layout_updated(sni_tray *tray) {
     /* Also emit properties changed for Version */
     sd_bus_emit_properties_changed(tray->bus, MENU_PATH, MENU_IFACE,
                                    "Version", NULL);
+    wake_loop(tray);
 }
 
 static void emit_sni_properties_changed(sni_tray *tray, const char *prop) {
     if (!tray->bus) return;
     sd_bus_emit_properties_changed(tray->bus, SNI_PATH, SNI_IFACE, prop, NULL);
+    wake_loop(tray);
 }
 
 /* ========================================================================== */
@@ -1101,12 +1115,14 @@ sni_tray *sni_tray_create(const uint8_t *icon_data, size_t icon_len,
         tray->icon_pixmaps = build_pixmaps(icon_data, icon_len);
     }
 
-    if (pipe(tray->quit_pipe) < 0) {
+    tray->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (tray->wake_fd < 0) {
         free(tray->tooltip_text);
         free(tray);
         return NULL;
     }
 
+    atomic_init(&tray->running, 1);
     return tray;
 }
 
@@ -1167,9 +1183,6 @@ int sni_tray_run(sni_tray *tray) {
         /* Not fatal — some environments don't have a watcher */
     }
 
-    tray->running = 1;
-    int bus_fd = sd_bus_get_fd(tray->bus);
-
     bus_unlock(tray);
 
     /* Event loop: process D-Bus messages until quit is signaled */
@@ -1194,19 +1207,33 @@ int sni_tray_run(sni_tray *tray) {
 
         if (!tray->running) break;
 
-        /* Wait for bus activity or quit signal (no bus access here). */
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(bus_fd, &rfds);
-        FD_SET(tray->quit_pipe[0], &rfds);
-        int maxfd = (bus_fd > tray->quit_pipe[0]) ? bus_fd : tray->quit_pipe[0];
+        /* Snapshot the bus wait state under the same lock as updates. Any
+         * update after unlock leaves wake_fd readable, so no wakeup is lost. */
+        bus_lock(tray);
+        uint64_t value, deadline;
+        while (read(tray->wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+        int bus_fd = sd_bus_get_fd(tray->bus);
+        int events = sd_bus_get_events(tray->bus);
+        r = sd_bus_get_timeout(tray->bus, &deadline);
+        bus_unlock(tray);
+        if (bus_fd < 0 || events < 0 || r < 0) break;
 
-        struct timeval tv = {.tv_sec = 1, .tv_usec = 0};
-        int sel = select(maxfd + 1, &rfds, NULL, NULL, &tv);
-        if (sel < 0 && errno != EINTR) break;
-        if (FD_ISSET(tray->quit_pipe[0], &rfds)) {
-            tray->running = 0;
+        int timeout = -1;
+        if (deadline != UINT64_MAX) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t now = (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+            uint64_t remaining = deadline > now ? deadline - now : 0;
+            uint64_t millis = remaining / 1000 + (remaining % 1000 != 0);
+            timeout = millis > INT_MAX ? INT_MAX : (int)millis;
         }
+
+        struct pollfd fds[] = {
+            {.fd = bus_fd, .events = (short)events},
+            {.fd = tray->wake_fd, .events = POLLIN},
+        };
+        if (!tray->running) break;
+        if (poll(fds, 2, timeout) < 0 && errno != EINTR) break;
     }
 
     /* Teardown under the lock so a late mutator can't touch a closing bus. */
@@ -1226,15 +1253,12 @@ int sni_tray_run(sni_tray *tray) {
 void sni_tray_quit(sni_tray *tray) {
     if (!tray) return;
     tray->running = 0;
-    /* Wake the select() */
-    char c = 1;
-    if (write(tray->quit_pipe[1], &c, 1) < 0) { /* ignore */ }
+    wake_loop(tray);
 }
 
 void sni_tray_destroy(sni_tray *tray) {
     if (!tray) return;
-    close(tray->quit_pipe[0]);
-    close(tray->quit_pipe[1]);
+    close(tray->wake_fd);
     free(tray->title);
     free(tray->tooltip_text);
     free(tray->bus_name);

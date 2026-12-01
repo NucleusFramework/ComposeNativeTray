@@ -31,6 +31,8 @@ internal class WindowsTrayManager(
     // Thread for running the tray (similar to macOS)
     private var trayThread: Thread? = null
 
+    @Volatile private var trayThreadId = 0
+
     // Coroutine scopes for callback handling
     private var mainScope: CoroutineScope? = null
     private var ioScope: CoroutineScope? = null
@@ -112,6 +114,7 @@ internal class WindowsTrayManager(
                         // Set menu-opened callback after init (TrayContext must exist)
                         setupMenuOpenedCallback(handle)
 
+                        trayThreadId = WindowsNativeBridge.nativeGetCurrentThreadId()
                         initialized.set(true)
 
                         // Signal that initialization is complete before entering the loop
@@ -168,7 +171,7 @@ internal class WindowsTrayManager(
         // Queue the update to be processed on the tray thread
         synchronized(updateQueueLock) {
             updateQueue.add(UpdateRequest(newIconPath, newTooltip, newOnLeftClick, newOnMenuOpened, newMenuItems))
-            updateQueueLock.notify()
+            WindowsNativeBridge.nativeWakeThread(trayThreadId)
         }
     }
 
@@ -182,13 +185,12 @@ internal class WindowsTrayManager(
     ) {
         synchronized(updateQueueLock) {
             checkedUpdateQueue.add(text to isChecked)
-            updateQueueLock.notify()
+            WindowsNativeBridge.nativeWakeThread(trayThreadId)
         }
     }
 
     private fun runMessageLoop() {
         log("Entering message loop on tray thread")
-        var consecutiveErrors = 0
         var initialPosCaptured = false
         var initialPosAttempts = 0
         var positionErrorCount = 0
@@ -215,40 +217,24 @@ internal class WindowsTrayManager(
                 when (result) {
                     -1 -> {
                         log("nativeLoopTray returned -1 (error or quit)")
-                        if (running.get() && initialized.get()) {
-                            consecutiveErrors++
-                            if (consecutiveErrors > 5) {
-                                log("Too many consecutive errors, exiting loop")
-                                break
-                            }
-                            Thread.sleep(100)
+                        break
+                    }
 
-                            // Try to recover
-                            val handle = trayHandle
-                            if (handle != 0L) {
-                                try {
-                                    log("Attempting to recover tray...")
-                                    WindowsNativeBridge.nativeUpdateTray(handle)
-                                    consecutiveErrors = 0
-                                } catch (e: Exception) {
-                                    log("Failed to recover: ${e.message}")
-                                    e.printStackTrace()
-                                }
-                            }
-                        } else {
-                            break
-                        }
+                    0 -> Unit
+                    else -> log("nativeLoopTray returned unexpected value: $result")
+                }
+                val hasPendingUpdates =
+                    synchronized(updateQueueLock) {
+                        updateQueue.isNotEmpty() || checkedUpdateQueue.isNotEmpty()
                     }
-                    0 -> {
-                        // Normal operation
-                        consecutiveErrors = 0
-                    }
-                    else -> {
-                        log("nativeLoopTray returned unexpected value: $result")
-                        consecutiveErrors = 0
+                if (running.get() && !hasPendingUpdates) {
+                    // Position retries are bounded; idle trays wait indefinitely.
+                    val retryPosition =
+                        !initialPosCaptured && initialPosAttempts < 60 && positionErrorCount < maxPositionErrors
+                    check(WindowsNativeBridge.nativeWaitTray(if (retryPosition) 50 else -1) == 0) {
+                        "Failed to wait for tray messages"
                     }
                 }
-                Thread.sleep(50)
             } catch (e: Exception) {
                 log("Exception in message loop: ${e.message}")
                 if (running.get()) {
@@ -519,6 +505,7 @@ internal class WindowsTrayManager(
     }
 
     private fun cleanupTray() {
+        trayThreadId = 0
         if (initialized.get()) {
             try {
                 log("Calling nativeExitTray()")
@@ -555,7 +542,7 @@ internal class WindowsTrayManager(
 
             // Wake up the thread if it's waiting
             synchronized(updateQueueLock) {
-                updateQueueLock.notify()
+                WindowsNativeBridge.nativeWakeThread(trayThreadId)
             }
 
             // Wait for the tray thread to finish

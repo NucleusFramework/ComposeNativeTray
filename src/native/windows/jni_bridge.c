@@ -262,6 +262,33 @@ Java_dev_nucleusframework_composenativetray_lib_windows_WindowsNativeBridge_nati
     return (jint)tray_loop((int)blocking);
 }
 
+JNIEXPORT jint JNICALL
+Java_dev_nucleusframework_composenativetray_lib_windows_WindowsNativeBridge_nativeGetCurrentThreadId(
+    JNIEnv *env, jclass clazz)
+{
+    (void)env; (void)clazz;
+    return (jint)GetCurrentThreadId();
+}
+
+JNIEXPORT void JNICALL
+Java_dev_nucleusframework_composenativetray_lib_windows_WindowsNativeBridge_nativeWakeThread(
+    JNIEnv *env, jclass clazz, jint threadId)
+{
+    (void)env; (void)clazz;
+    if (threadId) PostThreadMessageW((DWORD)threadId, WM_NULL, 0, 0);
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_nucleusframework_composenativetray_lib_windows_WindowsNativeBridge_nativeWaitTray(
+    JNIEnv *env, jclass clazz, jint timeoutMillis)
+{
+    (void)env; (void)clazz;
+    DWORD timeout = timeoutMillis < 0 ? INFINITE : (DWORD)timeoutMillis;
+    DWORD result = MsgWaitForMultipleObjectsEx(0, NULL, timeout, QS_ALLINPUT,
+                                              MWMO_INPUTAVAILABLE);
+    return result == WAIT_FAILED ? -1 : 0;
+}
+
 JNIEXPORT void JNICALL
 Java_dev_nucleusframework_composenativetray_lib_windows_WindowsNativeBridge_nativeUpdateTray(
     JNIEnv *env, jclass clazz, jlong handle)
